@@ -5,7 +5,7 @@
 #
 # Updates scripts and checks if a better model is available for your RAM.
 # Run via: local-ai-update
-# Or directly: curl -fsSL https://raw.githubusercontent.com/you/your-local-agent/main/update.sh | bash
+# Or directly: curl -fsSL https://raw.githubusercontent.com/noelps-git/your-local-agent/main/update.sh | bash
 # =============================================================================
 
 set -euo pipefail
@@ -14,8 +14,8 @@ set -euo pipefail
 # Constants
 # -----------------------------------------------------------------------------
 
-RAW_BASE="https://raw.githubusercontent.com/you/your-local-agent/main"
-REPO_URL="https://github.com/you/your-local-agent"
+RAW_BASE="https://raw.githubusercontent.com/noelps-git/your-local-agent/main"
+REPO_URL="https://github.com/noelps-git/your-local-agent"
 LOCAL_AI_DIR="${HOME}/.local-ai"
 INSTALL_DIR="${LOCAL_AI_DIR}/repo"
 LOG_FILE="${LOCAL_AI_DIR}/setup.log"

@@ -10,7 +10,7 @@
 #   bash setup.sh
 #
 # Or via curl (one-liner install):
-#   curl -fsSL https://raw.githubusercontent.com/you/your-local-agent/main/setup.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/noelps-git/your-local-agent/main/setup.sh | bash
 # =============================================================================
 
 set -euo pipefail
@@ -19,8 +19,8 @@ set -euo pipefail
 # Constants
 # -----------------------------------------------------------------------------
 
-REPO_URL="https://github.com/you/your-local-agent"
-RAW_BASE="https://raw.githubusercontent.com/you/your-local-agent/main"
+REPO_URL="https://github.com/noelps-git/your-local-agent"
+RAW_BASE="https://raw.githubusercontent.com/noelps-git/your-local-agent/main"
 LOCAL_AI_DIR="${HOME}/.local-ai"
 LOG_FILE="${LOCAL_AI_DIR}/setup.log"
 INSTALL_DIR="${HOME}/.local-ai/repo"
