@@ -219,6 +219,7 @@ start_test_server() {
     --port "${LLAMA_PORT}" \
     -ngl "${gpu_layers}" \
     -c 512 \
+    --threads 4 \
     --log-disable \
     > "${SERVER_LOG}" 2>&1 &
 

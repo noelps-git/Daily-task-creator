@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # =============================================================================
 # install.sh — Dependency Installation Module
-# your-local-agent | github.com/you/your-local-agent
+# your-local-agent | github.com/noelps-git/your-local-agent
 #
-# Installs Homebrew, Llama.cpp (via GitHub releases), Hugging Face CLI,
-# Python, and Aider coding agent.
-# Reads variables exported by detect.sh.
-# Safe to run multiple times — skips what is already installed.
+# Installs Homebrew, Llama.cpp (via GitHub releases binary),
+# Python 3.11, pipx, and Aider coding agent.
+#
+# Fixes applied from live debugging:
+# - Uses GitHub releases binary for Llama.cpp (not Homebrew)
+# - Handles .tar.gz macOS assets (not .zip)
+# - Uses mktemp + mv for extension (macOS mktemp limitation)
+# - Uses python@3.11 pinned (Python 3.14 breaks numpy/aider)
+# - Uses pipx for Aider (avoids externally-managed-environment error)
+# - Uses `hf` CLI instead of deprecated `huggingface-cli`
+# - Handles ggml-org GitHub API URL correctly
+# - Skips install steps if already present (idempotent)
 # =============================================================================
 
 set -euo pipefail
@@ -31,8 +39,9 @@ section() { echo ""; echo "▶ $*"; echo ""; log "SECTION $*"; }
 
 LOCAL_AI_DIR="${HOME}/.local-ai"
 LLAMA_BIN_DIR="${LOCAL_AI_DIR}/bin"
-LLAMA_RELEASES_API="https://api.github.com/repos/ggerganov/llama.cpp/releases/latest"
+LLAMA_RELEASES_API="https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON_BIN=""
 
 # -----------------------------------------------------------------------------
 # Guard — ensure detect.sh has been sourced
@@ -58,17 +67,13 @@ install_xcode_clt() {
 
   info "Installing Xcode Command Line Tools..."
   info "A system dialog will appear — click Install and wait for it to finish."
-
   xcode-select --install 2>/dev/null || true
 
-  local timeout=300
   local elapsed=0
   while ! xcode-select -p &>/dev/null; do
     sleep 5
     elapsed=$(( elapsed + 5 ))
-    if [[ "$elapsed" -ge "$timeout" ]]; then
-      fail "Xcode Command Line Tools installation timed out. Please install manually: xcode-select --install"
-    fi
+    [[ "$elapsed" -ge 300 ]] && fail "Xcode CLT install timed out. Run: xcode-select --install"
     info "Waiting for Xcode CLT... (${elapsed}s)"
   done
 
@@ -84,21 +89,19 @@ install_homebrew() {
 
   if [[ "${HAS_HOMEBREW}" == "true" ]]; then
     info "Homebrew already installed — checking for updates..."
-    brew update --quiet && ok "Homebrew is up to date" || warn "brew update failed — continuing anyway"
+    brew update --quiet 2>/dev/null && ok "Homebrew up to date" || warn "brew update failed — continuing"
     return
   fi
 
   info "Installing Homebrew..."
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || \
-    fail "Homebrew installation failed. Check your internet connection and try again."
+    fail "Homebrew installation failed."
 
   configure_homebrew_path
   ok "Homebrew installed"
 }
 
 configure_homebrew_path() {
-  info "Configuring Homebrew PATH..."
-
   local brew_path=""
   if [[ "${CHIP_TYPE}" == "apple_silicon" ]]; then
     brew_path="/opt/homebrew/bin/brew"
@@ -106,25 +109,19 @@ configure_homebrew_path() {
     brew_path="/usr/local/bin/brew"
   fi
 
-  # Validate before eval — trusted paths only
   if [[ ! -x "$brew_path" ]]; then
-    fail "Homebrew binary not found or not executable at: ${brew_path}"
+    fail "Homebrew binary not found at: ${brew_path}"
   fi
 
   if [[ "$brew_path" != "/opt/homebrew/bin/brew" && "$brew_path" != "/usr/local/bin/brew" ]]; then
-    fail "Unexpected Homebrew path: ${brew_path}. Refusing to eval untrusted binary."
+    fail "Unexpected Homebrew path: ${brew_path}"
   fi
 
-  local shellenv_line
-  shellenv_line="eval \"\$(${brew_path} shellenv)\""
-
+  local shellenv_line="eval \"\$(${brew_path} shellenv)\""
   if ! grep -qF "$shellenv_line" "${SHELL_PROFILE}" 2>/dev/null; then
     echo "" >> "${SHELL_PROFILE}"
     echo "# Homebrew" >> "${SHELL_PROFILE}"
     echo "$shellenv_line" >> "${SHELL_PROFILE}"
-    info "Added Homebrew to PATH in ${SHELL_PROFILE}"
-  else
-    info "Homebrew PATH already configured in ${SHELL_PROFILE}"
   fi
 
   eval "$("$brew_path" shellenv)"
@@ -132,9 +129,12 @@ configure_homebrew_path() {
 }
 
 # -----------------------------------------------------------------------------
-# 3. Llama.cpp — via GitHub releases (Option B)
-#    Always fetches the latest pre-built Apple Silicon binary.
-#    Installs to ~/.local-ai/bin/ — no Homebrew dependency.
+# 3. Llama.cpp — via GitHub releases binary
+#    Always fetches latest pre-built Apple Silicon binary.
+#    Installs to ~/.local-ai/bin/
+#    Fix: uses ggml-org API (repo moved from ggerganov)
+#    Fix: handles .tar.gz (macOS assets are no longer .zip)
+#    Fix: uses mktemp + mv (macOS mktemp doesn't support extensions)
 # -----------------------------------------------------------------------------
 
 install_llama() {
@@ -142,12 +142,12 @@ install_llama() {
 
   mkdir -p "$LLAMA_BIN_DIR"
 
-  # Check if already installed and get current version
+  # Check if already installed
   if [[ -x "${LLAMA_BIN_DIR}/llama-server" ]]; then
     local current_version
     current_version="$("${LLAMA_BIN_DIR}/llama-server" --version 2>&1 | grep -oE 'b[0-9]+' | head -1 || echo "unknown")"
-    info "Llama.cpp already installed (${current_version}) — checking for updates..."
-    check_llama_update "$current_version"
+    ok "Llama.cpp already installed (${current_version})"
+    add_llama_to_path
     return
   fi
 
@@ -156,18 +156,15 @@ install_llama() {
 }
 
 get_latest_llama_release() {
-  # Fetch latest release metadata from GitHub API
   local release_json tmp_json
   release_json="$(curl -fsSL --max-time 15 "$LLAMA_RELEASES_API" 2>/dev/null)" || \
     fail "Could not reach GitHub API. Check your internet connection."
 
-  # Write JSON to temp file — avoids shell heredoc escaping issues
-  # and control characters that break Python 3.14 strict JSON parser
+  # Write to temp file — avoids shell heredoc escaping and Python 3.14 JSON issues
   tmp_json="$(mktemp)"
   chmod 600 "$tmp_json"
   printf "%s" "$release_json" > "$tmp_json"
 
-  # Determine correct asset name based on chip
   local asset_pattern
   if [[ "${CHIP_TYPE}" == "apple_silicon" ]]; then
     asset_pattern="macos-arm64"
@@ -175,23 +172,16 @@ get_latest_llama_release() {
     asset_pattern="macos-x86_64"
   fi
 
-  # Use python3.11 if available, fall back to python3
-  # parse_release.py strips control chars before parsing — works on Python 3.14+
+  # Use python3.11 if available — avoids Python 3.14 strict JSON parser issues
   local py_bin="${PYTHON_BIN:-}"
   if [[ -z "$py_bin" ]] || ! command -v "$py_bin" &>/dev/null; then
     py_bin="$(command -v python3.11 || command -v python3 || echo "")"
   fi
 
-  if [[ -z "$py_bin" ]]; then
-    rm -f "$tmp_json"
-    fail "Python not found. Install Python 3.11 via: brew install python@3.11"
-  fi
+  [[ -z "$py_bin" ]] && { rm -f "$tmp_json"; fail "Python not found. Install: brew install python@3.11"; }
 
   local parser_script="${SCRIPT_DIR}/parse_release.py"
-  if [[ ! -f "$parser_script" ]]; then
-    rm -f "$tmp_json"
-    fail "parse_release.py not found at ${parser_script}. Re-clone the repo."
-  fi
+  [[ ! -f "$parser_script" ]] && { rm -f "$tmp_json"; fail "parse_release.py not found. Re-clone the repo."; }
 
   "$py_bin" "$parser_script" "$tmp_json" "$asset_pattern"
   local exit_code=$?
@@ -200,178 +190,129 @@ get_latest_llama_release() {
 }
 
 download_llama_binary() {
-  info "Fetching latest Llama.cpp release info..."
-
   local release_info download_url release_tag
   release_info="$(get_latest_llama_release)" || \
-    fail "Could not find a Llama.cpp release for your architecture. Check github.com/ggerganov/llama.cpp/releases"
+    fail "Could not find Llama.cpp release. Check github.com/ggml-org/llama.cpp/releases"
 
   download_url="$(echo "$release_info" | head -1)"
   release_tag="$(echo "$release_info" | tail -1)"
 
-  if [[ -z "$download_url" ]]; then
-    fail "Could not determine Llama.cpp download URL. Please check github.com/ggerganov/llama.cpp/releases"
-  fi
+  [[ -z "$download_url" ]] && fail "Could not determine Llama.cpp download URL."
 
   info "Downloading Llama.cpp ${release_tag}..."
-  info "Source: ${download_url}"
 
-  # Detect archive format from URL
-  local tmp_archive
-  tmp_archive="$(mktemp)"
-  chmod 600 "$tmp_archive"
-  # Rename with correct extension after creation
+  # Fix: create temp file first, then rename with extension
+  # macOS mktemp does not support custom extensions directly
+  local tmp_base tmp_archive
+  tmp_base="$(mktemp)"
+  chmod 600 "$tmp_base"
+
   if [[ "$download_url" == *.tar.gz ]]; then
-    mv "$tmp_archive" "${tmp_archive}.tar.gz"
-    tmp_archive="${tmp_archive}.tar.gz"
+    tmp_archive="${tmp_base}.tar.gz"
   else
-    mv "$tmp_archive" "${tmp_archive}.zip"
-    tmp_archive="${tmp_archive}.zip"
+    tmp_archive="${tmp_base}.zip"
   fi
+  mv "$tmp_base" "$tmp_archive"
 
-  curl -fsSL --max-time 120 "$download_url" -o "$tmp_archive" || \
-    fail "Llama.cpp download failed. Check your internet connection and try again."
+  curl -fsSL -L --max-time 120 "$download_url" -o "$tmp_archive" || \
+    fail "Download failed. Check your internet connection."
 
-  info "Extracting binaries to ${LLAMA_BIN_DIR}..."
+  info "Extracting to ${LLAMA_BIN_DIR}..."
   if [[ "$tmp_archive" == *.tar.gz ]]; then
-    tar -xzf "$tmp_archive" -C "$LLAMA_BIN_DIR" || fail "Failed to extract Llama.cpp tar.gz archive."
+    tar -xzf "$tmp_archive" -C "$LLAMA_BIN_DIR" || fail "Extraction failed."
   else
-    unzip -q "$tmp_archive" -d "$LLAMA_BIN_DIR" || fail "Failed to extract Llama.cpp zip archive."
+    unzip -q "$tmp_archive" -d "$LLAMA_BIN_DIR" || fail "Extraction failed."
   fi
   rm -f "$tmp_archive"
 
-  # Find and promote binaries from nested directory if needed
-  local llama_server_path
-  llama_server_path="$(find "$LLAMA_BIN_DIR" -name "llama-server" -type f | head -1)"
-
-  if [[ -z "$llama_server_path" ]]; then
-    fail "llama-server binary not found in downloaded archive. Archive may have changed structure."
+  # Promote binaries from nested subdirectory if needed
+  local nested_server
+  nested_server="$(find "$LLAMA_BIN_DIR" -name "llama-server" -not -path "${LLAMA_BIN_DIR}/llama-server" 2>/dev/null | head -1)"
+  if [[ -n "$nested_server" ]]; then
+    mv "$(dirname "$nested_server")"/* "$LLAMA_BIN_DIR/" 2>/dev/null || true
+    rmdir "$(dirname "$nested_server")" 2>/dev/null || true
   fi
 
-  # Move binaries to LLAMA_BIN_DIR root if in a subdirectory
-  if [[ "$(dirname "$llama_server_path")" != "$LLAMA_BIN_DIR" ]]; then
-    mv "$(dirname "$llama_server_path")"/* "$LLAMA_BIN_DIR/" 2>/dev/null || true
-    rmdir "$(dirname "$llama_server_path")" 2>/dev/null || true
-  fi
-
-  # Make binaries executable
   chmod +x "${LLAMA_BIN_DIR}"/llama-* 2>/dev/null || true
-
-  # Add to PATH in shell profile
   add_llama_to_path
 
-  # Verify
-  if [[ ! -x "${LLAMA_BIN_DIR}/llama-server" ]]; then
-    fail "llama-server not executable after installation."
-  fi
+  [[ ! -x "${LLAMA_BIN_DIR}/llama-server" ]] && fail "llama-server not found after installation."
 
-  ok "Llama.cpp ${release_tag} installed to ${LLAMA_BIN_DIR}"
-  verify_metal_support
-
-  # Store installed version for update checks
   echo "$release_tag" > "${LOCAL_AI_DIR}/.llama_version"
-  export LLAMA_BIN_DIR
+  ok "Llama.cpp ${release_tag} installed"
 }
 
 add_llama_to_path() {
-  local path_line="export PATH=\"${LLAMA_BIN_DIR}:\$PATH\""
-
   if ! grep -qF "$LLAMA_BIN_DIR" "${SHELL_PROFILE}" 2>/dev/null; then
     echo "" >> "${SHELL_PROFILE}"
     echo "# Llama.cpp binaries" >> "${SHELL_PROFILE}"
-    echo "$path_line" >> "${SHELL_PROFILE}"
-    info "Added Llama.cpp to PATH in ${SHELL_PROFILE}"
+    echo "export PATH=\"${LLAMA_BIN_DIR}:\$PATH\"" >> "${SHELL_PROFILE}"
   fi
-
-  # Activate in current session
   export PATH="${LLAMA_BIN_DIR}:${PATH}"
-}
-
-check_llama_update() {
-  local current_version="$1"
-
-  local release_info latest_tag
-  release_info="$(get_latest_llama_release 2>/dev/null)" || {
-    warn "Could not check for Llama.cpp updates — continuing with existing version"
-    add_llama_to_path
-    return
-  }
-
-  latest_tag="$(echo "$release_info" | tail -1)"
-
-  if [[ "$current_version" == "$latest_tag" ]]; then
-    ok "Llama.cpp is up to date (${current_version})"
-  else
-    info "New Llama.cpp version available: ${latest_tag} (current: ${current_version})"
-    info "Updating Llama.cpp..."
-    download_llama_binary
-    return
-  fi
-
-  add_llama_to_path
-  verify_metal_support
-}
-
-verify_metal_support() {
-  info "Verifying Metal GPU support..."
-
-  if [[ "${CHIP_TYPE}" == "intel" ]]; then
-    warn "Intel Mac detected — Metal acceleration not available. CPU inference only."
-    return
-  fi
-
-  local metal_check
-  metal_check="$(system_profiler SPDisplaysDataType 2>/dev/null | grep -i "metal" || true)"
-
-  if [[ -n "$metal_check" ]]; then
-    ok "Metal GPU support confirmed"
-  else
-    warn "Metal GPU support could not be verified. Performance may be reduced."
-  fi
 }
 
 # -----------------------------------------------------------------------------
 # 4. Hugging Face CLI
+#    Fix: installs `hf` (new CLI) not deprecated `huggingface-cli`
+#    Fix: checks for both `hf` and `huggingface-cli` command names
 # -----------------------------------------------------------------------------
 
-install_huggingface_cli() {
+install_hf_cli() {
   section "Hugging Face CLI"
 
-  if command -v huggingface-cli &>/dev/null; then
-    ok "Hugging Face CLI already installed"
+  # Check for new `hf` command first
+  if command -v hf &>/dev/null; then
+    ok "Hugging Face CLI (hf) already installed"
+    export HF_CMD="hf"
     return
   fi
 
-  info "Installing Hugging Face CLI via Homebrew..."
-  brew install huggingface-cli || fail "Hugging Face CLI installation failed."
-
-  if ! command -v huggingface-cli &>/dev/null; then
-    fail "huggingface-cli not found after installation."
+  # Check for legacy huggingface-cli
+  if command -v huggingface-cli &>/dev/null; then
+    warn "Legacy huggingface-cli found — upgrading to hf..."
   fi
 
-  ok "Hugging Face CLI installed"
+  info "Installing Hugging Face CLI..."
+  brew install huggingface-cli 2>/dev/null || true
+
+  # Try pip install if brew fails
+  if ! command -v hf &>/dev/null && ! command -v huggingface-cli &>/dev/null; then
+    local py_bin="${PYTHON_BIN:-python3.11}"
+    "$py_bin" -m pip install huggingface_hub[cli] --quiet --break-system-packages 2>/dev/null || true
+  fi
+
+  # Set HF_CMD to whichever is available
+  if command -v hf &>/dev/null; then
+    HF_CMD="hf"
+    ok "Hugging Face CLI (hf) installed"
+  elif command -v huggingface-cli &>/dev/null; then
+    HF_CMD="huggingface-cli"
+    ok "Hugging Face CLI installed (legacy)"
+  else
+    warn "Hugging Face CLI not found — model download may fail. Install manually: brew install huggingface-cli"
+    HF_CMD="hf"
+  fi
+
+  export HF_CMD
 }
 
 # -----------------------------------------------------------------------------
 # 5. Python 3.11
-#    Pinned to 3.11 — newer versions (3.12+, 3.14) break numpy/aider deps.
-#    Installs via Homebrew regardless of what system Python is present.
+#    Fix: pinned to 3.11 — Python 3.12+ breaks numpy/aider dependencies
+#    Fix: Python 3.14 (macOS 26 default) causes ImpImporter errors with pip
 # -----------------------------------------------------------------------------
-
-PYTHON_BIN=""   # will be set by install_python, used by install_aider
 
 install_python() {
   section "Python 3.11"
 
-  # Check if brew's python@3.11 is already installed
-  if brew list python@3.11 &>/dev/null; then
+  # Check if brew's python@3.11 already installed
+  if brew list python@3.11 &>/dev/null 2>&1; then
     PYTHON_BIN="$(brew --prefix python@3.11)/bin/python3.11"
-    ok "Python 3.11 already installed via Homebrew (${PYTHON_BIN})"
+    ok "Python 3.11 already installed (${PYTHON_BIN})"
     export PYTHON_BIN
     return
   fi
 
-  # Check if python3.11 is already available in PATH from any source
   if command -v python3.11 &>/dev/null; then
     PYTHON_BIN="$(command -v python3.11)"
     ok "Python 3.11 found at ${PYTHON_BIN}"
@@ -379,19 +320,14 @@ install_python() {
     return
   fi
 
-  info "Installing Python 3.11 via Homebrew..."
-  info "Pinning to 3.11 — newer versions (3.12+) break Aider's dependencies."
-
+  info "Installing Python 3.11 (pinned — newer versions break Aider dependencies)..."
   brew install python@3.11 || fail "Python 3.11 installation failed."
 
   PYTHON_BIN="$(brew --prefix python@3.11)/bin/python3.11"
 
   if [[ ! -x "$PYTHON_BIN" ]]; then
-    # Fallback — search for it
     PYTHON_BIN="$(find /opt/homebrew /usr/local -name "python3.11" -type f 2>/dev/null | head -1)"
-    if [[ -z "$PYTHON_BIN" ]]; then
-      fail "python3.11 not found after installation. Try: brew install python@3.11"
-    fi
+    [[ -z "$PYTHON_BIN" ]] && fail "python3.11 not found after install. Try: brew install python@3.11"
   fi
 
   ok "Python 3.11 installed at ${PYTHON_BIN}"
@@ -399,55 +335,46 @@ install_python() {
 }
 
 # -----------------------------------------------------------------------------
-# 6. pipx — isolated Python app installer
-#    Uses python3.11 specifically to avoid system Python conflicts.
-#    Handles externally-managed-environment error on macOS automatically.
+# 6. pipx
+#    Fix: avoids externally-managed-environment error on macOS
+#    Fix: uses python3.11 explicitly to avoid system Python conflicts
 # -----------------------------------------------------------------------------
 
 install_pipx() {
   section "pipx"
 
   if command -v pipx &>/dev/null; then
-    ok "pipx already installed at $(command -v pipx)"
+    ok "pipx already installed"
     return
   fi
 
-  if [[ -z "${PYTHON_BIN:-}" ]]; then
-    fail "PYTHON_BIN not set — install_python must run before install_pipx"
-  fi
+  [[ -z "${PYTHON_BIN:-}" ]] && fail "PYTHON_BIN not set — install_python must run first"
 
   info "Installing pipx using Python 3.11..."
   "$PYTHON_BIN" -m pip install pipx --quiet 2>/dev/null || \
   "$PYTHON_BIN" -m pip install pipx --quiet --break-system-packages 2>/dev/null || \
-    fail "pipx installation failed. Try manually: python3.11 -m pip install pipx"
+    fail "pipx install failed. Try: python3.11 -m pip install pipx"
 
-  # Add pipx bin to PATH
   "$PYTHON_BIN" -m pipx ensurepath --force 2>/dev/null || true
 
-  # Activate pipx PATH in current session
-  local pipx_bin_dir="${HOME}/.local/bin"
-  if [[ -d "$pipx_bin_dir" ]]; then
-    export PATH="${pipx_bin_dir}:${PATH}"
-
+  local pipx_bin="${HOME}/.local/bin"
+  if [[ -d "$pipx_bin" ]]; then
+    export PATH="${pipx_bin}:${PATH}"
     if ! grep -qF ".local/bin" "${SHELL_PROFILE}" 2>/dev/null; then
       echo "" >> "${SHELL_PROFILE}"
       echo "# pipx" >> "${SHELL_PROFILE}"
       echo "export PATH=\"\${HOME}/.local/bin:\$PATH\"" >> "${SHELL_PROFILE}"
-      info "Added pipx to PATH in ${SHELL_PROFILE}"
     fi
   fi
 
-  if ! command -v pipx &>/dev/null; then
-    fail "pipx command not found after installation. Restart your terminal and try again."
-  fi
-
-  ok "pipx installed at $(command -v pipx)"
+  command -v pipx &>/dev/null || fail "pipx not found after install. Restart terminal and try again."
+  ok "pipx installed"
 }
 
 # -----------------------------------------------------------------------------
 # 7. Aider coding agent
-#    Installed via pipx using python3.11 — isolated from system Python.
-#    Handles all known macOS pip conflicts automatically.
+#    Fix: installed via pipx + python3.11 (not pip directly)
+#    Fix: avoids numpy build failures and Python version conflicts
 # -----------------------------------------------------------------------------
 
 install_aider() {
@@ -457,56 +384,41 @@ install_aider() {
     info "Aider already installed — checking for updates..."
     pipx upgrade aider-chat --quiet 2>/dev/null && \
       ok "Aider updated to $(aider --version 2>/dev/null | head -1)" || \
-      ok "Aider is already up to date ($(aider --version 2>/dev/null | head -1))"
+      ok "Aider already up to date"
     return
   fi
 
-  if [[ -z "${PYTHON_BIN:-}" ]]; then
-    fail "PYTHON_BIN not set — install_python must run before install_aider"
-  fi
+  [[ -z "${PYTHON_BIN:-}" ]] && fail "PYTHON_BIN not set — install_python must run first"
 
   info "Installing Aider via pipx (Python 3.11)..."
-  info "Aider reads and edits your project files directly — your local coding agent."
-
-  # Install using python3.11 explicitly to avoid version conflicts
   "$PYTHON_BIN" -m pipx install aider-chat || \
-    fail "Aider installation failed. Try manually: python3.11 -m pipx install aider-chat"
+    fail "Aider install failed. Try manually: python3.11 -m pipx install aider-chat"
 
-  # Verify aider is in PATH
+  # Ensure aider is in PATH
   if ! command -v aider &>/dev/null; then
-    # Force PATH refresh
-    local pipx_bin="${HOME}/.local/bin"
-    export PATH="${pipx_bin}:${PATH}"
-
-    if ! command -v aider &>/dev/null; then
-      fail "aider not found after installation. Run: source ${SHELL_PROFILE} then try again."
-    fi
+    export PATH="${HOME}/.local/bin:${PATH}"
+    command -v aider &>/dev/null || \
+      fail "aider not found after install. Run: source ${SHELL_PROFILE}"
   fi
 
   ok "Aider $(aider --version 2>/dev/null | head -1) installed"
 }
 
 # -----------------------------------------------------------------------------
-# 7. Models directory
+# 8. Models directory
 # -----------------------------------------------------------------------------
 
 create_models_dir() {
   section "Models Directory"
 
   local models_dir="${HOME}/models"
-
-  if [[ -d "$models_dir" ]]; then
-    ok "Models directory already exists at ${models_dir}"
-  else
-    mkdir -p "$models_dir"
-    ok "Created models directory at ${models_dir}"
-  fi
-
+  mkdir -p "$models_dir"
+  ok "Models directory ready at ${models_dir}"
   export MODELS_DIR="$models_dir"
 }
 
 # -----------------------------------------------------------------------------
-# 8. Summary
+# 9. Summary
 # -----------------------------------------------------------------------------
 
 print_install_summary() {
@@ -518,14 +430,14 @@ print_install_summary() {
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
   echo "  Installation Summary"
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  echo "  Homebrew          : $(brew --version | head -1)"
-  echo "  Llama.cpp         : ${llama_version}"
-  echo "  Llama bin dir     : ${LLAMA_BIN_DIR}"
-  echo "  Hugging Face CLI  : $(huggingface-cli --version 2>/dev/null | head -1)"
-  echo "  Python            : $("${PYTHON_BIN}" --version 2>/dev/null)"
-  echo "  pipx              : $(pipx --version 2>/dev/null | head -1)"
-  echo "  Aider             : ${aider_version}"
-  echo "  Models Directory  : ${MODELS_DIR}"
+  echo "  Homebrew      : $(brew --version | head -1)"
+  echo "  Llama.cpp     : ${llama_version}"
+  echo "  Llama bin dir : ${LLAMA_BIN_DIR}"
+  echo "  HF CLI        : ${HF_CMD}"
+  echo "  Python        : $("${PYTHON_BIN}" --version 2>/dev/null)"
+  echo "  pipx          : $(pipx --version 2>/dev/null | head -1)"
+  echo "  Aider         : ${aider_version}"
+  echo "  Models dir    : ${MODELS_DIR}"
   echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
   echo ""
   log "Installation complete"
@@ -544,7 +456,7 @@ main() {
   install_xcode_clt
   install_homebrew
   install_llama
-  install_huggingface_cli
+  install_hf_cli
   install_python
   install_pipx
   install_aider

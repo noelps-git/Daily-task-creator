@@ -33,8 +33,9 @@ LOCAL_AI_DIR="${HOME}/.local-ai"
 LLAMA_BIN_DIR="${LOCAL_AI_DIR}/bin"
 AIDER_CONFIG_DIR="${HOME}/.aider"
 LLAMA_PORT=8080
-LLAMA_CONTEXT=4096
-LLAMA_GPU_LAYERS=99   # offload all layers to Metal GPU
+LLAMA_CONTEXT=2048    # reduced for lower memory pressure and cooler operation
+LLAMA_GPU_LAYERS=10   # reduced from 99 — keeps laptop cool, slower but stable
+LLAMA_THREADS=4       # limits CPU threads to reduce heat
 
 # -----------------------------------------------------------------------------
 # Guard — ensure detect.sh and download.sh have been sourced
@@ -115,6 +116,7 @@ write_aliases() {
   local port="${LLAMA_PORT}"
   local gpu_layers="${LLAMA_GPU_LAYERS}"
   local context="${LLAMA_CONTEXT}"
+  local threads="${LLAMA_THREADS}"
 
   # Adjust GPU layers for Intel — use CPU only
   if [[ "${CHIP_TYPE}" == "intel" ]]; then
@@ -137,7 +139,7 @@ write_aliases() {
 
 ${marker}
 # Start Llama.cpp server and launch Aider in current project folder
-alias local-ai-start='${LLAMA_BIN_DIR}/llama-server -m "${model_path}" --port ${port} -ngl ${gpu_layers} -c ${context} > "${LOCAL_AI_DIR}/server.log" 2>&1 & echo "Starting model server..." && sleep 5 && aider --openai-api-base http://localhost:${port}/v1 --openai-api-key local --model openai/local'
+alias local-ai-start='${LLAMA_BIN_DIR}/llama-server -m "${model_path}" --port ${port} -ngl ${gpu_layers} -c ${context} --threads ${threads} > "${LOCAL_AI_DIR}/server.log" 2>&1 & echo "Starting model server..." && sleep 8 && aider --openai-api-base http://localhost:${port}/v1 --openai-api-key local --model openai/local'
 
 # Stop the Llama.cpp server
 alias local-ai-stop='pkill -f "llama-server" && echo "Server stopped."'
