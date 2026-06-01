@@ -1,0 +1,13 @@
+{
+  "name": "notion-daily-tasks",
+  "version": "1.0.0",
+  "description": "Auto-creates daily task entries in Notion at 5AM IST",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "@notionhq/client": "^2.2.15",
+    "node-cron": "^3.0.3"
+  }
+}
